@@ -23,14 +23,11 @@ plots/
 # Vector figures; the repository distributes PNG only
 *.svg
 
-# IDE and coding-agent metadata
+# IDE metadata
 .vscode/
 .idea/
 *.swp
 *.swo
-.claude/
-.codex/
-.agents/
 
 # macOS
 .DS_Store
@@ -76,9 +73,6 @@ wandb/
 .ipynb_checkpoints/
 .mypy_cache/
 .ruff_cache/
-
-# Local audit artifacts (never publish)
-AUDIT.md
 
 # Archived/obsolete outputs
 archives/

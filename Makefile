@@ -6,6 +6,7 @@ SHELL := /bin/bash
 	combine-cycpeptmpdb-npmmpd combine-halflife-peptides combine-all generate-splits \
 	analyze-similarity analyze-tasks analyze-splits analyze-uncertainty analyze-tests analyze-ranking analyze-results analyze-distributions analyze-all \
 	prepare-all run-framework-non-neural run-framework-neural run-framework \
+	cv-partitions cv-trees cv-neural cv-analyze \
 	prepare reproduce verify
 
 process-cycpeptmpdb:
@@ -76,6 +77,18 @@ run-framework-neural:
 
 run-framework:
 	$(PYTHON) -m cycpepnet.runner
+
+cv-partitions:
+	$(PYTHON) -m cycpepnet.runner --cv --partitions-only
+
+cv-trees:
+	$(PYTHON) -m cycpepnet.runner --cv --model-type non-neural
+
+cv-neural:
+	$(PYTHON) -m cycpepnet.runner --cv --model-type neural --split-method butina_morgan
+
+cv-analyze:
+	$(PYTHON) -m cycpepnet.analyze.analyze_repeated_cv
 
 reproduce:
 	$(PYTHON) -m cycpepnet.reproduce

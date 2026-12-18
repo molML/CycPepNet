@@ -585,6 +585,7 @@ def method_performance_cells(
     group_col: str,
     compute,
     reference: pd.DataFrame,
+    ba_reference: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
 
     reference_keys = set(
@@ -619,9 +620,9 @@ def method_performance_cells(
                 for value, task in zip(selected["test_mean"], selected["task"])
             ]
         else:
-            ba_reference = minmax_reference(seed_df, tasks, task_type, metric)
+            scale = minmax_reference(seed_df, tasks, task_type, metric) if ba_reference is None else ba_reference
             selected["score"] = [
-                minmax_score(value, task, ba_reference, higher_is_better=True)
+                minmax_score(value, task, scale, higher_is_better=True)
                 for value, task in zip(selected["test_mean"], selected["task"])
             ]
 

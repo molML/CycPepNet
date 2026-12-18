@@ -1,16 +1,22 @@
 import argparse
 import json
 import os
+import socket
 import sys
+import time
 import traceback
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime
+from functools import lru_cache
+from multiprocessing import get_context
 from pathlib import Path
 import numpy as np
 import pandas as pd
 import wandb
 import torch
 from cycpepnet.benchmark import BENCHMARK_TASKS, BenchmarkTask, DATA_ROOT, load_task_data
+from cycpepnet.cv import CV_METHODS, CV_OF_SPLIT, CV_ROOT, CV_TASKS, cv_jobs, generate_partitions, is_done, read_job_chunk, result_path as cv_result_path, write_job_list
 from cycpepnet.models.baseline import MeanPredictor
 from cycpepnet.models.fps import RandomForestModel, XGBoostModel
 from cycpepnet.models.graphs import GCNModel, MPNNModel
@@ -31,8 +37,10 @@ SPLIT_METHODS             = ["butina_morgan", "random"]
 NEURAL_KEYS: set[str]     = {"lstm", "lstm_fragsmiles", "transformer", "transformer_fragsmiles", "gcn", "mpnn", "chemberta2", "peptide_clm2", "pretrained_gin", "molclr"}
 
 # Weights & Biases configuration
-WANDB_ENTITY  = os.environ.get("WANDB_ENTITY")
-WANDB_PROJECT = os.environ.get("WANDB_PROJECT", "CycPepNet")
+WANDB_ENTITY     = os.environ.get("WANDB_ENTITY")
+WANDB_PROJECT    = os.environ.get("WANDB_PROJECT", "CycPepNet")
+WANDB_PROJECT_CV = "CycPepNet-repeated-cv"
+THREAD_VARIABLES = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")
 
 
 # Framework matrix
@@ -664,6 +672,230 @@ def _print_summary_table(summary: pd.DataFrame) -> None:
 _TASK_MAP  = {t.name: t for t in BENCHMARK_TASKS}
 _ENTRY_MAP = {e.key: e for e in BENCHMARK_MATRIX}
 
+# Task data cached per worker
+@lru_cache(maxsize=None)
+def _cv_task_data(task_name: str, data_root: Path) -> tuple:
+    return load_task_data(_TASK_MAP[task_name], data_root)
+
+# Train and score one entry on one cross-validation partition
+def _run_cv_job(
+
+    task_name   : str,
+    entry_key   : str,
+    split_file  : Path,
+    data_root   : Path,
+    results_root: Path,
+    n_jobs      : int,
+    wandb_mode  : str | None,
+    hpo_timeout : int | None,
+
+) -> str:
+
+    task         = _TASK_MAP[task_name]
+    entry        = _with_hpo_timeout([_ENTRY_MAP[entry_key]], hpo_timeout)[0] if hpo_timeout else _ENTRY_MAP[entry_key]
+    _, metadata  = load_split(split_file)
+    method       = metadata["method"]
+    repeat, fold = metadata["repeat"], metadata["fold"]
+
+    if entry.kwargs.get("device") == "cuda" and not torch.cuda.is_available():
+        raise RuntimeError(f"{entry.key} needs CUDA, which is unavailable on {socket.gethostname()}")
+
+    kwargs = {**entry.kwargs, "n_jobs": n_jobs} if entry.key.startswith(("rf_", "xgb_")) else entry.kwargs
+    model  = entry.model_cls(seed=repeat, task_type=task.task_type, **kwargs)
+    start  = time.perf_counter()
+
+    run = wandb.init(
+        entity  = WANDB_ENTITY,
+        project = WANDB_PROJECT_CV,
+        mode    = wandb_mode,
+        dir     = results_root.parent,
+        name    = f"{task.name}__{method}__{entry.key}__r{repeat}_k{fold}",
+        group   = f"{task.name}__{method}__{entry.key}",
+        config  = {
+            "task"        : task.name,
+            "task_type"   : task.task_type,
+            "model"       : entry.key,
+            "rep"         : entry.rep.value,
+            "split_method": method,
+            "repeat"      : repeat,
+            "fold"        : fold,
+            "n_folds"     : metadata["n_folds"],
+            "seed"        : repeat,
+            "n_jobs"      : n_jobs,
+            **{key: (value.__name__ if isinstance(value, type) else value) for key, value in entry.kwargs.items()},
+        },
+    )
+
+    run.define_metric("hpo/trial")
+    run.define_metric("hpo/*", step_metric="hpo/trial")
+    run.define_metric("train_epoch")
+    run.define_metric("train/*", step_metric="train_epoch")
+    run.define_metric("val/*",   step_metric="train_epoch")
+
+    try:
+        metrics, preds = evaluate_model(
+            task         = task,
+            model        = model,
+            rep_type     = entry.rep,
+            split_file   = split_file,
+            data_root    = data_root,
+            verbose      = False,
+            log_fn       = run.log,
+            return_preds = True,
+            task_data    = _cv_task_data(task_name, data_root),
+        )
+
+    except Exception:
+        run.finish(exit_code=1)
+        raise
+
+    elapsed = time.perf_counter() - start
+    rp      = cv_result_path(results_root, task, entry.key, method, repeat, fold)
+
+    run.summary.update({(f"val/{key[4:]}" if key.startswith("val_") else f"test/{key}"): value for key, value in metrics.items()})
+    run.summary["elapsed_s"] = elapsed
+    run.finish()
+
+    _save_predictions(rp, preds)
+    _save_result(rp, {
+        "task"        : task.name,
+        "task_type"   : task.task_type,
+        "model_key"   : entry.key,
+        "rep"         : entry.rep.value,
+        "split_method": method,
+        "repeat"      : repeat,
+        "fold"        : fold,
+        "n_folds"     : metadata["n_folds"],
+        "seed"        : repeat,
+        "n_jobs"      : n_jobs,
+        "host"        : socket.gethostname(),
+        "job_id"      : os.environ.get("CYCPEPNET_JOB_ID"),
+        "device_name" : torch.cuda.get_device_name(0) if entry.key in NEURAL_KEYS and torch.cuda.is_available() else None,
+        "split_sha256": file_sha256(split_file),
+        "elapsed_s"   : round(elapsed, 2),
+        "timestamp"   : datetime.now().isoformat(timespec="seconds"),
+        "hpo"         : getattr(model, "hpo_metadata", None),
+        **metrics,
+    })
+
+    return f"{task.name}  {method}  r{repeat} k{fold}  {entry.key}  {elapsed:.0f} s"
+
+# CPU cores this process may use
+def _available_cpus() -> int:
+    return len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+
+# Print a failed job with its traceback
+def _report_cv_error(job: tuple, exc: Exception) -> None:
+    print(f"  [ERROR] {'  '.join(map(str, job))}", flush=True)
+    traceback.print_exception(exc)
+
+# Run cross-validation jobs in this process, or side by side on spawned workers
+def _execute_cv(
+
+    jobs        : list[tuple[str, str, Path]],
+    data_root   : Path,
+    results_root: Path,
+    workers     : int,
+    wandb_mode  : str | None,
+    hpo_timeout : int | None,
+
+) -> None:
+
+    n_jobs = -1 if workers == 1 else max(1, _available_cpus() // workers)
+    errors = 0
+
+    if workers > 1:
+        for name in THREAD_VARIABLES:
+            os.environ[name] = str(n_jobs)
+
+    os.environ["WANDB_SILENT"] = "true"
+
+    print(f"  {len(jobs)} runs on {workers} workers, {n_jobs} threads each", flush=True)
+
+    if workers == 1:
+
+        for job in jobs:
+
+            try:
+                print(f"  [done]  {_run_cv_job(*job, data_root, results_root, n_jobs, wandb_mode, hpo_timeout)}", flush=True)
+
+            except Exception as exc:
+                errors += 1
+                _report_cv_error(job, exc)
+
+    else:
+
+        with ProcessPoolExecutor(max_workers=workers, mp_context=get_context("spawn")) as pool:
+
+            futures = {pool.submit(_run_cv_job, *job, data_root, results_root, n_jobs, wandb_mode, hpo_timeout): job for job in jobs}
+
+            for future in as_completed(futures):
+
+                try:
+                    print(f"  [done]  {future.result()}", flush=True)
+
+                except Exception as exc:
+                    errors += 1
+                    _report_cv_error(futures[future], exc)
+
+    print(f"\n  Completed: {len(jobs) - errors}  Errors: {errors}")
+
+    if errors:
+        raise RuntimeError(f"Cross-validation incomplete: {errors} runs failed.")
+
+# Write or check the partitions of the selected tasks and schemes
+def prepare_cv_partitions(data_root: Path, tasks: list[BenchmarkTask], methods: list[str]) -> None:
+
+    for task in tasks:
+        for method in methods:
+            checked, new = generate_partitions(task, method, data_root)
+            print(f"  {task.name}  {method}: {checked} partitions checked, {new} new without a stored copy", flush=True)
+
+# Run every missing entry-partition pair of a selection, or write the selection as a job list
+def run_cv(
+
+    data_root   : Path,
+    results_root: Path,
+    tasks       : list[BenchmarkTask],
+    entries     : list[BenchmarkEntry],
+    methods     : list[str],
+    repeats     : list[int] | None = None,
+    folds       : list[int] | None = None,
+    workers     : int              = 1,
+    wandb_mode  : str | None       = "disabled",
+    hpo_timeout : int | None       = None,
+    job_list    : Path | None      = None,
+
+) -> None:
+
+    prepare_cv_partitions(data_root, tasks, methods)
+
+    jobs = cv_jobs(tasks, methods, {entry.key: entry.tasks for entry in entries}, repeats, folds, data_root)
+
+    if job_list is not None:
+        write_job_list(job_list, jobs)
+        return
+
+    _execute_cv([job for job in jobs if not is_done(job, results_root)], data_root, results_root, workers, wandb_mode, hpo_timeout)
+
+# Run the missing jobs of one chunk of a job list on up to `workers` processes
+def run_cv_chunk(
+
+    job_list    : Path,
+    chunk       : int,
+    chunk_size  : int,
+    data_root   : Path,
+    results_root: Path,
+    workers     : int,
+    wandb_mode  : str | None,
+    hpo_timeout : int | None,
+
+) -> None:
+
+    jobs = [job for job in read_job_chunk(job_list, chunk, chunk_size) if not is_done(job, results_root)]
+
+    _execute_cv(jobs, data_root, results_root, max(1, min(workers, len(jobs))), wandb_mode, hpo_timeout)
+
 # Build argument parser for CLI
 def _build_parser() -> argparse.ArgumentParser:
 
@@ -709,9 +941,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Run only neural (GPU) models, only non-neural (CPU) models, or all (default).",
     )
 
-    p.add_argument("--data-root",    default="data/processed", type=Path)
+    p.add_argument("--data-root", default=DATA_ROOT, type=Path)
 
-    p.add_argument("--results-root", default="outputs/runs",  type=Path)
+    p.add_argument(
+        "--results-root", default=None, type=Path,
+        help="Result folder (default: outputs/runs, or outputs/repeated_cv/runs with --cv).",
+    )
 
     p.add_argument(
         "--split-method", choices=SPLIT_METHODS, default=None,
@@ -719,15 +954,77 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     p.add_argument(
-        "--wandb", action="store_true",
-        help="Opt in to online Weights & Biases logging; disabled by default.",
+        "--wandb", nargs="?", const="online", default=None, choices=["online", "offline"],
+        help="Opt in to Weights & Biases logging, online unless 'offline' is given; disabled by default.",
     )
+
+    p.add_argument(
+        "--cv", action="store_true",
+        help="Run the repeated K-fold partitions of each split method instead of its single split and seeds. Tasks default to the main ones.",
+    )
+
+    p.add_argument("--repeats", nargs="+", type=int, default=None, help="With --cv: repetitions to run (default: all).")
+
+    p.add_argument("--folds", nargs="+", type=int, default=None, help="With --cv: folds to run (default: all).")
+
+    p.add_argument(
+        "--workers", type=int, default=None,
+        help="With --cv: parallel worker processes, each with an equal share of the CPU threads (default: 1, or --chunk-size with --job-list).",
+    )
+
+    p.add_argument(
+        "--partitions-only", action="store_true",
+        help="With --cv: write the partitions, or check them against the stored ones, without training.",
+    )
+
+    p.add_argument(
+        "--write-job-list", type=Path, default=None,
+        help="With --cv: write the selected runs to this tab-separated file instead of running them.",
+    )
+
+    p.add_argument(
+        "--job-list", type=Path, default=None,
+        help="With --cv: run one chunk of a file written by --write-job-list, so that each task of a job array takes its own slice.",
+    )
+
+    p.add_argument("--chunk",      type=int, default=None, help="With --job-list: index of the chunk to run.")
+
+    p.add_argument("--chunk-size", type=int, default=None, help="With --job-list: runs per chunk (default: 1).")
 
     return p
 
 if __name__ == "__main__":
 
-    args = _build_parser().parse_args()
+    parser = _build_parser()
+    args   = parser.parse_args()
+
+    cv_only = {"--repeats": args.repeats, "--folds": args.folds, "--workers": args.workers, "--partitions-only": args.partitions_only, "--write-job-list": args.write_job_list, "--job-list": args.job_list, "--chunk": args.chunk}
+
+    if not args.cv and any(value not in (None, False) for value in cv_only.values()):
+        parser.error(f"{', '.join(name for name, value in cv_only.items() if value not in (None, False))} need --cv")
+
+    if args.cv and args.seeds is not None:
+        parser.error("--cv takes its seeds from the repetitions; do not combine it with --seeds")
+
+    if args.job_list is not None and args.chunk is None:
+        parser.error("--job-list needs --chunk")
+
+    if args.job_list is None and (args.chunk is not None or args.chunk_size is not None):
+        parser.error("--chunk and --chunk-size need --job-list")
+
+    fixed_by_list = {"--tasks": args.tasks, "--models": args.models, "--model-type": args.model_type != "all", "--split-method": args.split_method, "--repeats": args.repeats, "--folds": args.folds, "--partitions-only": args.partitions_only, "--write-job-list": args.write_job_list}
+
+    if args.job_list is not None and any(value not in (None, False) for value in fixed_by_list.values()):
+        parser.error(f"--job-list fixes the runs; do not combine it with {', '.join(name for name, value in fixed_by_list.items() if value not in (None, False))}")
+
+    if args.partitions_only and args.write_job_list is not None:
+        parser.error("--partitions-only writes no job list; do not combine it with --write-job-list")
+
+    if args.chunk_size is None:
+        args.chunk_size = 1
+
+    if args.results_root is None:
+        args.results_root = CV_ROOT / "runs" if args.cv else RESULTS_ROOT
 
     if args.aggregate_only:
         aggregate_results(
@@ -756,8 +1053,25 @@ if __name__ == "__main__":
         base_entries   = selected_entries if selected_entries is not None else BENCHMARK_MATRIX
         entries_to_run = _with_hpo_timeout(base_entries, args.hpo_timeout)
 
-    methods    = [args.split_method] if args.split_method else SPLIT_METHODS
-    wandb_mode = None if args.wandb else "disabled"
+    wandb_mode = "disabled" if args.wandb is None else (None if args.wandb == "online" else args.wandb)
+
+    if args.cv:
+
+        cv_tasks   = selected_tasks if selected_tasks is not None else CV_TASKS
+        cv_methods = [CV_OF_SPLIT[args.split_method]] if args.split_method else CV_METHODS
+
+        if args.job_list is not None:
+            run_cv_chunk(args.job_list, args.chunk, args.chunk_size, args.data_root, args.results_root, args.workers or args.chunk_size, wandb_mode, args.hpo_timeout)
+
+        elif args.partitions_only:
+            prepare_cv_partitions(args.data_root, cv_tasks, cv_methods)
+
+        else:
+            run_cv(args.data_root, args.results_root, cv_tasks, entries_to_run, cv_methods, args.repeats, args.folds, args.workers or 1, wandb_mode, args.hpo_timeout, args.write_job_list)
+
+        sys.exit(0)
+
+    methods = [args.split_method] if args.split_method else SPLIT_METHODS
 
     for method in methods:
         run_benchmark(

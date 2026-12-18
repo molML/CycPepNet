@@ -9,7 +9,7 @@ from cycpepnet.utils.data_paths import DATASET_PROPERTIES, get_processed_dataset
 SOURCES      = ("cycpeptmpdb", "macrocycledb", "npmmpd", "peplife2", "pepmsnd", "peptherdia")
 COMBINATIONS = ("cycpeptmpdb_npmmpd", "halflife_peptides")
 
-# Copy the released curated tables and splits into a separate output root, never replacing different files
+# Copy the released curated tables and splits, including the cross-validation partitions, into a separate output root, never replacing different files
 def _copy_release(parser: argparse.ArgumentParser, dataset: str, output_root: Path) -> None:
     datasets = DATASET_PROPERTIES if dataset == "all" else (dataset,)
 
@@ -20,7 +20,7 @@ def _copy_release(parser: argparse.ArgumentParser, dataset: str, output_root: Pa
         if source.resolve() == destination.resolve():
             parser.error("Use a separate output root for representation generation.")
 
-        for original in [source / f"{name}.csv", *sorted((source / "splits").glob("*.json"))]:
+        for original in [source / f"{name}.csv", *sorted((source / "splits").glob("*.json")), *sorted((source / "cv_splits").glob("*.json"))]:
             target = destination / original.relative_to(source)
             if target.exists() and target.read_bytes() != original.read_bytes():
                 parser.error(f"Refusing to replace different data at {target}; choose a fresh output root.")

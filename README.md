@@ -3,14 +3,14 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-v.%201.0.0-green" alt="Version">
+  <img src="https://img.shields.io/badge/Version-v.%201.1.0-green" alt="Version">
   <img src="https://img.shields.io/badge/python-v.3.12-blue" alt="Python">
   <img src="https://img.shields.io/badge/license-MIT-orange" alt="License">
 </p>
 
 CycPepNet is an open framework that compares molecular representations and machine-learning models for cyclic-peptide **binding affinity, membrane permeability and half-life**. It accompanies *Assessing the predictive limits of machine learning on cyclic peptides* (Benito and Grisoni).
 
-The framework covers 20 regression/classification tasks, 45 model configurations, two split methods and five training seeds. Saved run records allow every analysis and figure to be reproduced without retraining models.
+The framework covers 20 regression/classification tasks, 45 model configurations, two split methods and five training seeds. Saved run records allow every single-split analysis and figure to be reproduced without retraining models.
 
 ![The properties CycPepNet predicts and the representations and models it compares](figures/Overview.png)
 
@@ -181,6 +181,46 @@ pixi run python -m cycpepnet.prepare --stage representations
 pixi run python -m cycpepnet.benchmark --data-root outputs/processed
 ```
 
+## Repeated cross-validation
+
+The single split of the main analysis fixes the test compounds, so its five seeds cannot show how much the scores depend on which compounds are held out. The repeated cross-validation resamples them for the 12 formulations of the six main tasks. Each task gets five repetitions of K-fold, with K = 5 for NPMMPD and CycPeptMPDB and K = 2 for the four tasks below 500 compounds, which gives 25 or 10 test folds. `butina_cv` shuffles the Butina clusters of the main split into folds, and a cluster larger than one fold stays in training in every fold. `random_cv` does the same with every compound as its own cluster. One ninth of each training pool is held out for validation, and the model seed is the repetition index.
+
+The 360 partitions are released under `data/processed/<dataset>/cv_splits/` as `{task}_{scheme}_r{repeat}_k{fold}.json`. They are not part of `release-manifest.json`. `cv-partitions` regenerates them from the data, stops if any train, validation or test index differs from the released file, and reports how many partitions it checked.
+
+```bash
+pixi run python -m cycpepnet.prepare --stage representations --from-release
+export CYCPEPNET_DATA_ROOT=outputs/processed
+pixi run cv-partitions
+pixi run cv-trees --tasks npmmpd_reg --models mean rf_physchem --repeats 0 --folds 0
+```
+
+The fingerprints and graphs are not tracked, so the first command generates them from the released tables. `cv-trees` and `cv-neural` run the non-neural and neural configurations on every partition and skip the runs that already have a result. Without `--tasks` they cover the 12 main formulations, and `--models`, `--repeats`, `--folds` and `--split-method` narrow the selection. The full tree scope takes days on a workstation, and `--workers N` runs N processes side by side with an equal share of the CPU threads. The neural entries request CUDA, tune for up to four hours per run, and stop if no GPU is available. Results go to `outputs/repeated_cv/runs/<task>/<scheme>/<model>__r<repeat>_k<fold>.json` with the predictions in a matching `.npz`, and `CYCPEPNET_CV_ROOT` moves that root.
+
+To spread the runs over a job array of any scheduler, write them to a file once and let each array task run one chunk of it:
+
+```bash
+pixi run python -m cycpepnet.runner --cv --split-method butina_morgan --model-type neural --write-job-list outputs/repeated_cv/jobs.tsv
+pixi run python -m cycpepnet.runner --cv --job-list outputs/repeated_cv/jobs.tsv --chunk "$TASK_INDEX" --chunk-size 10 --workers 2
+```
+
+The file holds one run per line. Each array task passes its own index as `--chunk`, and resubmitting the array reruns only the runs without a result. `CYCPEPNET_JOB_ID` records the scheduler's job identifier in each result.
+
+`pixi run cv-analyze` needs the complete set of run records, which are not distributed with the repository, and fails on a partial set. It also reads the single-split records of `results/`, needs no GPU, and writes its tables to `outputs/repeated_cv/analysis/`.
+
+The 17 tables of the published analysis are released under `results_cv/`, which `release-manifest.json` does not cover. `pixi run python -m cycpepnet.analyze.make_cv_figures` draws the nine `sfig_cv_*` figures from them into `outputs/repeated_cv/analysis/figures/`, and `CYCPEPNET_CV_TABLES` points it at a regenerated set. `sfig_cv_contrasts`, `sfig_cv_resolution` and `sfig_cv_variability` need only the tables. The other six also need the run records and are skipped without them.
+
+## Supplementary analyses
+
+Two Supporting Information analyses run outside `cycpepnet.reproduce`:
+
+```bash
+pixi run python -m cycpepnet.analyze.analyze_half_life_sources
+pixi run python -m cycpepnet.prepare --stage representations --from-release --representations morgan_fp
+pixi run python -m cycpepnet.analyze.analyze_class_distances --data-root outputs/processed
+```
+
+`analyze_half_life_sources` breaks the combined half-life table down by source and assay group. It reads only the curated tables and writes its tables and figure to `outputs/half_life_sources/`. `analyze_class_distances` compares the Tanimoto distances within and between the classes of each classification task with the released balanced accuracies. It reads the Morgan fingerprints that the second command generates, writes its tables to `outputs/class_distances/` and its figure under `plots/supplementary/`.
+
 ## Input data
 
 The framework snapshot is nine exact provider files. They are **not distributed with this repository**: acquire each one from its provider under the terms that provider sets. [`data/sources.csv`](data/sources.csv) records each one with its SHA-256 hash, acquisition link and review status; [`data/source-evidence.json`](data/source-evidence.json) holds the evidence and comparisons behind that review. Those two files carry the reviewed licensing status of every source.
@@ -214,7 +254,7 @@ This establishes file identity, not redistribution rights. Keep the framework sn
 
 ### Curated tables
 
-`data/processed/<dataset>/` holds the curated CSVs and the released split indices under `splits/`. Fingerprint, graph and fragSMILES caches are not tracked; `python -m cycpepnet.prepare --stage representations` regenerates them, and their manifests refuse caches whose ordered SMILES or implementation hash do not match.
+`data/processed/<dataset>/` holds the curated CSVs, the released split indices under `splits/`, and the repeated cross-validation partitions under `cv_splits/`, which `release-manifest.json` does not cover. Fingerprint, graph and fragSMILES caches are not tracked; `python -m cycpepnet.prepare --stage representations` regenerates them, and their manifests refuse caches whose ordered SMILES or implementation hash do not match.
 
 ## How to cite
 

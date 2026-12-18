@@ -36,6 +36,8 @@ mapchiral           = ">=0.0.7"
 mxfp                = ">=1.1.3"
 transformers        = ">=4.40"
 safetensors         = ">=0.4"
+torchao             = "==0.17.0"
+torchtune           = "==0.6.1"
 hyper-fingerprints  = ">=0.2.2"
 
 [tasks]
@@ -77,6 +79,12 @@ prepare-all = "python -m cycpepnet.prepare --stage all"
 run-framework-non-neural = "python -m cycpepnet.runner --model-type non-neural"
 run-framework-neural     = "python -m cycpepnet.runner --model-type neural"
 run-framework            = "python -m cycpepnet.runner"
+
+# REPEATED CROSS-VALIDATION
+cv-partitions = "python -m cycpepnet.runner --cv --partitions-only"
+cv-trees      = "python -m cycpepnet.runner --cv --model-type non-neural"
+cv-neural     = "python -m cycpepnet.runner --cv --model-type neural --split-method butina_morgan"
+cv-analyze    = "python -m cycpepnet.analyze.analyze_repeated_cv"
 
 # PREPARATION, REPRODUCTION, VERIFICATION, VALIDATION
 prepare   = "python -m cycpepnet.prepare"

@@ -1,0 +1,13 @@
+task,metric,kendall_tau,p,best_cv,best_single
+cycpeptmpdb_cls,balanced_acc,0.15555555555555553,0.6006536596119929,xgb_map4c_fp,rf_hdf_fp
+cycpeptmpdb_reg,rmse,-0.15555555555555553,0.6006536596119929,xgb_map4c_fp,rf_hdf_fp
+macrocycledb_mc4r_ki_cls,balanced_acc,-0.5111111111111111,0.04662257495590829,rf_mxfp_fp,xgb_map4c_fp
+macrocycledb_mc4r_ki_reg,rmse,0.4222222222222222,0.10831349206349207,xgb_count_r2_fp,rf_count_r2_fp
+macrocycledb_oprm1_ki_cls,balanced_acc,0.15555555555555553,0.6006536596119929,xgb_binary_r2_fp,rf_binary_r2_fp
+macrocycledb_oprm1_ki_reg,rmse,-0.37777777777777777,0.1557418430335097,xgb_count_r2_fp,xgb_hdf_fp
+macrocycledb_sstr2_ic50_cls,balanced_acc,-0.1111111111111111,0.7274895282186948,rf_hdf_fp,xgb_map4c_fp
+macrocycledb_sstr2_ic50_reg,rmse,0.15555555555555553,0.6006536596119929,rf_map4c_fp,xgb_map4c_fp
+npmmpd_cls,balanced_acc,0.19999999999999998,0.4843127204585538,xgb_mxfp_fp,xgb_count_r2_fp
+npmmpd_reg,rmse,-0.5111111111111111,0.04662257495590829,rf_mxfp_fp,rf_binary_r2_fp
+peplife2_pepmsnd_peptherdia_cls,balanced_acc,-0.15555555555555553,0.6006536596119929,rf_count_r2_fp,xgb_binary_r2_fp
+peplife2_pepmsnd_peptherdia_reg,rmse,0.6,0.016666115520282188,rf_count_r2_fp,xgb_binary_r2_fp
